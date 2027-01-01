@@ -70,6 +70,9 @@ export interface PlannerDeps {
   complete: (req: CompletionRequest) => Promise<{ text: string; model: string }>;
   model: { provider: import("@hivekit/models").ProviderId; id: string };
   attribution: { thread_id: string; job_id: string; task_id: string | null };
+  temperature?: number;
+  maxTokens?: number;
+  timeoutMs?: number;
 }
 
 export type PlanOutcome =
@@ -104,9 +107,9 @@ export async function planJob(userMessage: string, deps: PlannerDeps): Promise<P
     system,
     messages: [{ role: "user", content: userMessage }],
     jsonSchema: PLAN_JSON_SCHEMA,
-    maxTokens: 2048,
-    temperature: 0.1,
-    timeoutMs: 30_000,
+    maxTokens: deps.maxTokens ?? 2048,
+    temperature: deps.temperature ?? 0.1,
+    timeoutMs: deps.timeoutMs ?? 30_000,
     attribution: deps.attribution,
   };
 

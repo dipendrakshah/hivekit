@@ -1,11 +1,16 @@
 /**
  * OpenAI-compatible adapter (OpenRouter, Groq, Together, Fireworks, Ollama,
- * LM Studio, custom base URLs) — ARCHITECTURE §4.4.
+ * LM Studio, DeepSeek, custom base URLs) — ARCHITECTURE §4.4.
  *
  * Plain `fetch` against /chat/completions, no vendor SDK, streaming passed
  * through as normalized Delta chunks. Usage comes from the final chunk or the
  * non-stream response; when a provider sends none the gateway estimates and
  * flags `usageEstimated` (never silently blend a guess into a measurement).
+ *
+ * DeepSeek chat documents `response_format: json_object`, not `json_schema`.
+ * When a gateway rejects schema mode the adapter retries json_object, then
+ * prompt-only JSON. Temperature is sent when configured; a provider that
+ * ignores it (DeepSeek thinking mode) is not treated as a failure.
  */
 import type {
   Completion,
@@ -14,6 +19,7 @@ import type {
   ToolCall,
   Usage,
 } from "./types";
+import { chatCompletionsUrl, isDeepSeekEndpoint } from "./compat";
 
 export interface OpenAiCompatOptions {
   baseUrl: string;
@@ -49,8 +55,24 @@ function sseBody(res: ReadableStream<Uint8Array> | null, onJson: (o: unknown) =>
   })();
 }
 
+function schemaHint(req: CompletionRequest): string {
+  if (!req.jsonSchema) return "";
+  return (
+    `\n\nOutput STRICT JSON matching this schema (no prose around it):\n` +
+    `Schema: ${JSON.stringify(req.jsonSchema.schema)}`
+  );
+}
+
+function withSystemHint(req: CompletionRequest, hint: string): CompletionRequest {
+  if (!hint) return req;
+  return { ...req, system: `${req.system}${hint}` };
+}
+
 /** Turn a normalized request into the OpenAI wire body. */
-export function buildOpenAiRequest(req: CompletionRequest): Record<string, unknown> {
+export function buildOpenAiRequest(
+  req: CompletionRequest,
+  opts?: { baseUrl?: string },
+): Record<string, unknown> {
   const messages: Record<string, unknown>[] = [];
   if (req.system) messages.push({ role: "system", content: req.system });
   for (const m of req.messages) {
@@ -87,9 +109,35 @@ export function buildOpenAiRequest(req: CompletionRequest): Record<string, unkno
     }));
   }
   if (req.jsonSchema) {
-    body.response_format = { type: "json_schema", json_schema: { name: req.jsonSchema.name, schema: req.jsonSchema.schema } };
+    const format = req.jsonFormat ?? "json_schema";
+    if (format === "json_object") {
+      body.response_format = { type: "json_object" };
+    } else {
+      body.response_format = { type: "json_schema", json_schema: { name: req.jsonSchema.name, schema: req.jsonSchema.schema } };
+    }
+  }
+  if (req.disableThinking && isDeepSeekEndpoint(req.model.provider, opts?.baseUrl ?? "")) {
+    body.thinking = { type: "disabled" };
   }
   return body;
+}
+
+async function postChat(
+  req: CompletionRequest,
+  opts: OpenAiCompatOptions,
+  fetchFn: typeof fetch,
+  signal: AbortSignal,
+): Promise<Response> {
+  const body = buildOpenAiRequest(req, { baseUrl: opts.baseUrl });
+  return fetchFn(chatCompletionsUrl(req.model.provider, opts.baseUrl), {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      authorization: `Bearer ${opts.apiKey}`,
+    },
+    body: JSON.stringify(body),
+    signal,
+  });
 }
 
 export async function completeOpenAiCompat(
@@ -98,20 +146,37 @@ export async function completeOpenAiCompat(
   onDelta?: (d: Delta) => void,
 ): Promise<Completion> {
   const fetchFn = opts.fetchFn ?? fetch;
-  const body = buildOpenAiRequest(req);
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), req.timeoutMs);
 
   try {
-    const res = await fetchFn(`${opts.baseUrl}/chat/completions`, {
-      method: "POST",
-      headers: {
-        "content-type": "application/json",
-        authorization: `Bearer ${opts.apiKey}`,
-      },
-      body: JSON.stringify(body),
-      signal: controller.signal,
-    });
+    let attempt = req;
+    let res = await postChat(attempt, opts, fetchFn, controller.signal);
+    for (let hop = 0; hop < 3 && !res.ok; hop++) {
+      const errText = await res.text().catch(() => "");
+      if (res.status === 400 && attempt.jsonSchema && (attempt.jsonFormat ?? "json_schema") === "json_schema"
+        && /json_schema|response_format|structured.?output/i.test(errText)) {
+        // Schema mode rejected → json_object (DeepSeek / mixed OpenRouter models).
+        attempt = withSystemHint({ ...attempt, jsonFormat: "json_object" }, schemaHint(attempt));
+        res = await postChat(attempt, opts, fetchFn, controller.signal);
+        continue;
+      }
+      if (res.status === 400 && attempt.jsonSchema && attempt.jsonFormat === "json_object"
+        && /json_object|response_format/i.test(errText)) {
+        // json_object rejected → drop response_format; schema stays in the prompt.
+        attempt = withSystemHint({ ...attempt, jsonSchema: undefined, jsonFormat: undefined }, schemaHint(attempt));
+        res = await postChat(attempt, opts, fetchFn, controller.signal);
+        continue;
+      }
+      // A provider that 400s on temperature (rare) gets one retry without it.
+      // DeepSeek thinking mode ignores temperature and still returns 200.
+      if (res.status === 400 && attempt.temperature !== undefined && /temperature/i.test(errText)) {
+        attempt = { ...attempt, temperature: undefined };
+        res = await postChat(attempt, opts, fetchFn, controller.signal);
+        continue;
+      }
+      throw new Error(`openai-compat ${res.status}: ${errText.slice(0, 300)}`);
+    }
     if (!res.ok) {
       const errText = await res.text().catch(() => "");
       throw new Error(`openai-compat ${res.status}: ${errText.slice(0, 300)}`);
@@ -122,6 +187,7 @@ export async function completeOpenAiCompat(
     const toolCalls: ToolCall[] = [];
     let usage: Usage | null = null;
     let servedModelId = req.model.id;
+    const body = buildOpenAiRequest(attempt, { baseUrl: opts.baseUrl });
 
     await sseBody(res.body, (json) => {
       const ch = json as {

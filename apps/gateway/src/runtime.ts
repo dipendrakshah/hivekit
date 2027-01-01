@@ -31,6 +31,10 @@ export interface ModelConfig {
   provider: import("@hivekit/models").ProviderId;
   model: string;
   fallback?: string;
+  fallbackProvider?: string;
+  temperature?: number;
+  max_tokens?: number;
+  timeout_ms?: number;
 }
 
 export interface RuntimeDeps {
@@ -56,6 +60,8 @@ export interface RuntimeDeps {
   capabilities?: Map<string, import("@hivekit/models").ProbeRecord>;
   /** Config: how long a probe verdict is trusted (capability_probe_ttl_days). */
   capabilityTtlMs?: number;
+  /** Per-lens capability probe timeout (capability_probe_timeout_ms). */
+  capabilityProbeTimeoutMs?: number;
   /** Vault/env connector wiring for the live job bus. */
   connectors?: ToolWireDeps;
   siteRepo?: SiteRepo | null;
@@ -180,6 +186,9 @@ export class MasterRuntime {
       threadSummary: `thread ${threadId}; job ${jobId}`,
       model: { provider: master.provider, id: master.model },
       attribution: { thread_id: threadId, job_id: jobId, task_id: null },
+      temperature: master.temperature,
+      maxTokens: master.max_tokens,
+      timeoutMs: master.timeout_ms,
       complete: async (req) => {
         const res = await this.#gatewayCall(req);
         return { text: res.completion.text, model: res.completion.servedModelId };
@@ -270,11 +279,11 @@ export class MasterRuntime {
       memoryBlock: this.deps.memoryBlockFor(threadId),
       findings,
       model: { provider: this.deps.models.worker.provider, id: this.deps.models.worker.model },
-      fallbackModel: () =>
-        this.deps.models.worker.fallback
-          ? { provider: this.deps.models.worker.provider, id: this.deps.models.worker.fallback }
-          : null,
+      fallbackModel: () => this.#fallbackRef(this.deps.models.worker),
       complete: async (req) => (await this.#gatewayCall(req)).completion,
+      temperature: this.deps.models.worker.temperature,
+      maxTokens: this.deps.models.worker.max_tokens,
+      timeoutMs: this.deps.models.worker.timeout_ms,
       bus,
       wallClockMs: 120_000,
       onApprovalNeeded: async (card, payloadHash) => await this.#parkForApproval(jobId, threadId, card, payloadHash),
@@ -445,21 +454,45 @@ export class MasterRuntime {
 
   // ------------------------------------------------------------------ gateway + recovery
 
+  #fallbackRef(role: ModelConfig): { provider: import("@hivekit/models").ProviderId; id: string } | null {
+    if (!role.fallback) return null;
+    return {
+      provider: (role.fallbackProvider ?? role.provider) as import("@hivekit/models").ProviderId,
+      id: role.fallback,
+    };
+  }
+
+  #providerEntry(name: string): { provider: string; baseUrl: string; apiKey: string } | null {
+    const reg = this.deps.providers[name] ?? this.deps.providers[name.split("/")[0] ?? ""];
+    const provider = this.deps.providers[name] ? name : (name.split("/")[0] ?? name);
+    const apiKey = this.deps.apiKeyFor(provider) ?? this.deps.apiKeyFor(name);
+    if (!reg || !apiKey) return null;
+    return { provider, baseUrl: reg.base_url.replace(/\/$/, ""), apiKey };
+  }
+
   async #gatewayCall(req: import("@hivekit/models").CompletionRequest) {
     const { provider, id } = req.model;
-    const reg = this.deps.providers[provider] ?? this.deps.providers[id.split("/")[0] ?? ""];
-    const apiKey = this.deps.apiKeyFor(provider);
-    if (!reg || !apiKey)
+    const primary = this.#providerEntry(provider) ?? this.#providerEntry(id.split("/")[0] ?? "");
+    if (!primary)
       throw Object.assign(new Error(`429 no credentials for provider ${provider} (model ${id})`), {});
     return gatewayComplete(req, {
-      registry: () => ({ provider, baseUrl: reg.base_url.replace(/\/$/, ""), apiKey }),
+      registry: (name) => {
+        const hit = this.#providerEntry(name);
+        if (!hit) return null;
+        return {
+          provider: hit.provider as import("@hivekit/models").ProviderId,
+          baseUrl: hit.baseUrl,
+          apiKey: hit.apiKey,
+        };
+      },
       catalog: this.deps.catalog,
       spend: this.#spend,
       capabilityTtlMs: this.deps.capabilityTtlMs ?? 24 * 3600_000,
       capabilities: this.#caps,
+      probeTimeoutMs: this.deps.capabilityProbeTimeoutMs,
       fallbackFor: (m) => {
-        const fb = m.id === this.deps.models.master.model ? this.deps.models.master.fallback : this.deps.models.worker.fallback;
-        return fb ? { provider: m.provider, id: fb } : null;
+        const role = m.id === this.deps.models.master.model ? this.deps.models.master : this.deps.models.worker;
+        return this.#fallbackRef(role);
       },
       onDelta: (d) => {
         if (d.kind === "text") this.deps.onDelta(req.attribution.thread_id, d.text);

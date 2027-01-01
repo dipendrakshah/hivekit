@@ -11,6 +11,7 @@ import type {
   ToolCall,
   Usage,
 } from "./types";
+import { anthropicMessagesUrl } from "./compat";
 
 export interface AnthropicOptions {
   baseUrl: string;
@@ -90,7 +91,7 @@ export async function completeAnthropic(
   const body = buildAnthropicRequest(req);
 
   try {
-    const res = await fetchFn(`${opts.baseUrl}/v1/messages`, {
+    const res = await fetchFn(anthropicMessagesUrl(opts.baseUrl), {
       method: "POST",
       headers: {
         "content-type": "application/json",

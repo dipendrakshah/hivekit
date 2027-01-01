@@ -12,6 +12,14 @@ describe("config loader", () => {
     expect(cfg.server.port).toBe(8787);
     expect(cfg.policy.mode).toBe("ask");
     expect(cfg.limits.max_workers_per_job).toBe(8);
+    expect(cfg.capability_probe_timeout_ms).toBe(20_000);
+  });
+
+  test("probe timeout is configurable from YAML and env", () => {
+    const p = join(dir, "probe.yaml");
+    writeFileSync(p, "capability_probe_timeout_ms: 15000\n");
+    expect(loadConfig({ HIVEKIT_CONFIG: p }).capability_probe_timeout_ms).toBe(15000);
+    expect(loadConfig({ HIVEKIT_PROBE_TIMEOUT_MS: "45000" }).capability_probe_timeout_ms).toBe(45000);
   });
 
   test("unknown top-level key fails startup loudly", () => {

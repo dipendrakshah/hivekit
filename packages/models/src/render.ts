@@ -97,10 +97,14 @@ export function renderForCapability(
   }
 
   // No jsonMode -> inline the schema with one worked example and strip it.
+  // json_object mode still needs the schema in the prompt: the wire form
+  // only asks for JSON, not a named schema (DeepSeek chat).
   let jsonSchema = req.jsonSchema;
   if (req.jsonSchema && !caps.jsonMode) {
     system = inlineJson(system, req.jsonSchema, req.messages);
     jsonSchema = undefined;
+  } else if (req.jsonSchema && req.jsonFormat === "json_object") {
+    system = inlineJson(system, req.jsonSchema, req.messages);
   }
 
   // Ordering matters: the tool shim may have RE-CREATED a system string

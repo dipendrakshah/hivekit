@@ -20,7 +20,9 @@ export interface CallAttribution {
 export type ProviderId =
   | "openai_compat" // OpenRouter, Groq, Together, Fireworks, Ollama, custom base URLs
   | "anthropic"
-  | "zai"; // Z.ai GLM — OpenAI-compatible (adapter dispatch falls through to openai_compat)
+  | "zai" // Z.ai GLM — OpenAI-compatible (adapter dispatch falls through to openai_compat)
+  | "openrouter"
+  | "deepseek"; // OpenAI-compatible chat at https://api.deepseek.com (no /v1)
 // Google optional later — deliberately absent until a PRD asks for it.
 
 export interface ModelRef {
@@ -49,7 +51,9 @@ export const ALL_CAPABLE: CapabilityVector = {
 };
 
 export function isCrippled(c: CapabilityVector): boolean {
-  return !c.systemRole || !c.nativeTools || !c.jsonMode || !c.needle8k;
+  // nativeTools is unused by the live worker (text shim only), so it does not
+  // mark a model weak on its own.
+  return !c.systemRole || !c.jsonMode || !c.needle8k;
 }
 
 /** A simple provider-neutral conversation turn. */
@@ -80,6 +84,10 @@ export interface CompletionRequest {
   messages: ConversationMessage[];
   tools?: ToolDef[];
   jsonSchema?: JsonSchemaConstraint;
+  /** Wire form for jsonSchema. DeepSeek chat documents json_object, not json_schema. */
+  jsonFormat?: "json_schema" | "json_object";
+  /** Probe calls set this so a thinking DeepSeek model can answer cheap lenses. */
+  disableThinking?: boolean;
   temperature?: number;
   maxTokens: number;
   timeoutMs: number;
