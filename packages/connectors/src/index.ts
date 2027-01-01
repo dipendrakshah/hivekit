@@ -13,5 +13,6 @@ export { SiteRepo, makeSiteTools } from "./site";
 export { makeXTools, signOAuth1 } from "./x";
 export type { XCredentials } from "./x";
 export { sendMail } from "./smtp";
+export type { SmtpConfig } from "./smtp";
 export { makeEmailTools, realImapPoller } from "./email";
 export type { MailboxPoller, FetchOne } from "./email";

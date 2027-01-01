@@ -24,6 +24,8 @@ import { planJob, type Plan, type PlanTask } from "./planner";
 import { runTask, type TaskOutcome, type WorkerFinding } from "./worker";
 import { makeSqliteSpendLogger, ensureSpendMigration, jobSpendUsd } from "./spend";
 import { journalAppend } from "./db";
+import { registerGatewayTools, type ToolWireDeps } from "./tools";
+import type { SiteRepo } from "@hivekit/connectors";
 
 export interface ModelConfig {
   provider: import("@hivekit/models").ProviderId;
@@ -54,6 +56,9 @@ export interface RuntimeDeps {
   capabilities?: Map<string, import("@hivekit/models").ProbeRecord>;
   /** Config: how long a probe verdict is trusted (capability_probe_ttl_days). */
   capabilityTtlMs?: number;
+  /** Vault/env connector wiring for the live job bus. */
+  connectors?: ToolWireDeps;
+  siteRepo?: SiteRepo | null;
 }
 
 export class MasterRuntime {
@@ -111,6 +116,7 @@ export class MasterRuntime {
     this.insertSystem(threadId, `📋 Plan (${plan.plan.tasks.length} tasks): ${plan.plan.intent}`);
     this.#enqueueTasks(jobId, threadId, plan.plan, workDir);
 
+    await this.#prepareSite(jobId);
     await this.#runPendingTasks(jobId, threadId);
     return jobId;
   }
@@ -320,10 +326,28 @@ export class MasterRuntime {
         return { ok: true };
       },
     });
-    registerGatewayTools(bus, this.deps, threadId);
+    // Tests may claim a tool name first (gated fakes); live factories fill the rest.
     this.deps.extraTools?.(bus);
+    registerGatewayTools(
+      bus,
+      {
+        ...(this.deps.connectors ?? {}),
+        siteRepo: this.deps.siteRepo ?? this.deps.connectors?.siteRepo,
+      },
+      threadId,
+    );
     this.#buses.set(jobId, bus);
     return bus;
+  }
+
+  async #prepareSite(jobId: string): Promise<void> {
+    const repo = this.deps.siteRepo ?? this.deps.connectors?.siteRepo;
+    if (!repo) return;
+    try {
+      await repo.startJobBranch(jobId);
+    } catch (err) {
+      console.error(`[site] branch for ${jobId.slice(0, 8)}: ${(err as Error).message.slice(0, 200)}`);
+    }
   }
 
   async #parkForApproval(
@@ -451,8 +475,14 @@ export class MasterRuntime {
    * pending semantics via the statuses they already hold.
    */
   async recoverOnBoot(): Promise<{ resumed: number; jobs: string[] }> {
+    // Echo jobs have no task rows; JobRunner recovery owns those. Model jobs
+    // persist tasks before workers run, so this filter keeps the two paths apart.
     const jobs = this.deps.db
-      .query("SELECT id, thread_id, title, created_at FROM jobs WHERE status IN ('planning','running','needs_approval','merging')")
+      .query(
+        `SELECT id, thread_id, title, created_at FROM jobs
+         WHERE status IN ('planning','running','needs_approval','merging')
+           AND id IN (SELECT job_id FROM tasks)`,
+      )
       .all() as Array<{ id: string; thread_id: string; title: string; created_at: string }>;
     for (const j of jobs) {
       journalAppend(this.deps.db, "job", j.id, undefined as never, "resumed", { resumed: true });
@@ -462,9 +492,9 @@ export class MasterRuntime {
     }
     for (const j of jobs) {
       // Fire-and-forget with job-level isolation; boot must not hang on models.
-      void this.#runPendingTasks(j.id, j.thread_id).catch((err) =>
-        this.#finishJob(j.id, "failed", (err as Error).message.slice(0, 300)),
-      );
+      void this.#prepareSite(j.id)
+        .then(() => this.#runPendingTasks(j.id, j.thread_id))
+        .catch((err) => this.#finishJob(j.id, "failed", (err as Error).message.slice(0, 300)));
     }
     return { resumed: jobs.length, jobs: jobs.map((j) => j.id) };
   }
@@ -477,46 +507,4 @@ export class MasterRuntime {
   }
 }
 
-// ------------------------------------------------------------------ tool registration
-
-function registerGatewayTools(bus: ToolBus, deps: RuntimeDeps, threadId: string): void {
-  void deps; void threadId;
-  // Minimal in-repo tools so workers always have SOMETHING lawful to call.
-  const { z } = require("zod") as typeof import("zod");
-  bus.register({
-    name: "fs.write",
-    kind: "fs",
-    inputSchema: z.object({ path: z.string(), content: z.string() }) as never,
-    describe: (input: { path?: string }) => ({ title: `write ${input?.path ?? "file"}` }),
-    execute: async (input: unknown, ctx: import("@hivekit/tools").ExecutionContext) => {
-      const i = input as { path: string; content: string };
-      const safe = i.path.replace(/\.\./g, "").replace(/^\/+/, "");
-      try {
-        const { mkdirSync, writeFileSync } = require("node:fs") as typeof import("node:fs");
-        const path = require("node:path") as typeof import("node:path");
-        const abs = path.join(ctx.workDir, safe);
-        mkdirSync(path.dirname(abs), { recursive: true });
-        writeFileSync(abs, i.content);
-        return { ok: true, structured: { wrote: safe, bytes: i.content.length } };
-      } catch (err) {
-        return { ok: false, error: (err as Error).message.slice(0, 200) };
-      }
-    },
-  } as never);
-  bus.register({
-    name: "fs.read",
-    kind: "fs",
-    inputSchema: z.object({ path: z.string() }) as never,
-    execute: async (input: unknown, ctx: import("@hivekit/tools").ExecutionContext) => {
-      const i = input as { path: string };
-      const { readFileSync } = require("node:fs") as typeof import("node:fs");
-      const path = require("node:path") as typeof import("node:path");
-      try {
-        const abs = path.join(ctx.workDir, i.path.replace(/\.\./g, ""));
-        return { ok: true, output: readFileSync(abs, "utf8").slice(0, 40_000) };
-      } catch (err) {
-        return { ok: false, error: (err as Error).message.slice(0, 200) };
-      }
-    },
-  } as never);
-}
+export { registerGatewayTools } from "./tools";
