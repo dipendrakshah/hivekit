@@ -7,9 +7,10 @@
  * parsed frames are plain typed objects.
  *
  * Frame list per ARCHITECTURE §4.1. Handlers for frames belonging to later
- * streams (jobs beyond echo, routines, models, connectors) are defined now
- * and answered with `res.error { code: "not_implemented" }` until their
- * stream lands — the protocol is complete, the runtime grows into it.
+ * streams (models, connectors settings) are defined now and answered with
+ * `res.error { code: "not_implemented" }` until their stream lands — the
+ * protocol is complete, the runtime grows into it. Routine create/pause/resume
+ * are handled by the gateway scheduler.
  */
 import { z } from "zod";
 
@@ -286,9 +287,6 @@ export type FramePayload<T extends FrameType> = z.infer<(typeof FrameTypes)[T]>;
 export const NotYetImplemented: readonly string[] = [
   "req.connector.set",
   "req.models.set",
-  "req.routine.create",
-  "req.routine.pause",
-  "req.routine.resume",
 ];
 
 /** Events are server→client only; clients must never send them. */

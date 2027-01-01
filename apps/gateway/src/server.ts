@@ -21,6 +21,7 @@ import { TokenRelay } from "./relay";
 import type { JobRunner } from "./jobs";
 import type { MasterRuntime } from "./runtime";
 import type { Redactor } from "./redact";
+import type { RoutineScheduler } from "./scheduler";
 
 const PING_INTERVAL_MS = 25_000;
 const IDLE_TIMEOUT_MS = 60_000;
@@ -32,6 +33,7 @@ export interface ServerDeps {
   auth: AuthService;
   jobs: JobRunner;
   runtime?: MasterRuntime;
+  routines?: RoutineScheduler;
   redactor: Redactor;
   publicUrl: string;
   port?: number;
@@ -324,6 +326,43 @@ export function createServer(deps: ServerDeps) {
         const ok = await deps.runtime.deny(approval_id, "operator");
         if (!ok) return sendError(ws, frame.id, "not_found", "approval not found or already decided");
         ws.send(JSON.stringify({ v: 1, id: frame.id, type: "res.ok", payload: {} }));
+        return;
+      }
+      case "req.routine.create": {
+        if (!deps.routines) return sendError(ws, frame.id, "not_implemented", "routines not wired");
+        const payload = data as {
+          name: string;
+          cron: string;
+          prompt_template: string;
+          notify: "always" | "on-approval-only" | "silent-until-done";
+          key: string;
+        };
+        try {
+          const routine = await deps.routines.create(payload);
+          ws.send(JSON.stringify({ v: 1, id: frame.id, type: "res.ok", payload: { routine } }));
+          broadcast("event.routines.changed", { routines: deps.routines.list() });
+        } catch (err) {
+          const code = (err as { code?: string }).code === "conflict" ? "conflict" : "bad_frame";
+          return sendError(ws, frame.id, code, (err as Error).message.slice(0, 300));
+        }
+        return;
+      }
+      case "req.routine.pause": {
+        if (!deps.routines) return sendError(ws, frame.id, "not_implemented", "routines not wired");
+        const { routine_id } = data as { routine_id: string };
+        const ok = await deps.routines.pause(routine_id);
+        if (!ok) return sendError(ws, frame.id, "not_found", "routine does not exist");
+        ws.send(JSON.stringify({ v: 1, id: frame.id, type: "res.ok", payload: {} }));
+        broadcast("event.routines.changed", { routines: deps.routines.list() });
+        return;
+      }
+      case "req.routine.resume": {
+        if (!deps.routines) return sendError(ws, frame.id, "not_implemented", "routines not wired");
+        const { routine_id } = data as { routine_id: string };
+        const ok = await deps.routines.resume(routine_id);
+        if (!ok) return sendError(ws, frame.id, "not_found", "routine does not exist");
+        ws.send(JSON.stringify({ v: 1, id: frame.id, type: "res.ok", payload: {} }));
+        broadcast("event.routines.changed", { routines: deps.routines.list() });
         return;
       }
       default:

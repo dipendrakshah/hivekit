@@ -17,6 +17,9 @@ import { ThreadWorkspace } from "./workspace";
 import { createServer } from "./server";
 import { mkdirSync, existsSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { ensureSiteClone } from "./tools";
+import { RoutineScheduler } from "./scheduler";
+import { recoverGatewayOnBoot } from "./boot";
 
 function fail(message: string): never {
   console.error(`hivekit: ${message}`);
@@ -129,11 +132,24 @@ async function main(): Promise<void> {
     ? `${env.HIVEKIT_DATA}/threads`
     : cfg.threads_dir;
 
+  const secrets = { vault, env, redactor };
+  const siteRepo = await ensureSiteClone({ dataDir, connectors: cfg.connectors, secrets });
+  if (siteRepo) console.log(`[boot] site connector clone ready`);
+
   let runtime: MasterRuntime | undefined;
   if (hasModels) {
     runtime = new MasterRuntime({
       db,
       threadsDir,
+      connectors: {
+        vault,
+        env,
+        redactor,
+        dataDir,
+        connectors: cfg.connectors,
+        siteRepo,
+      },
+      siteRepo,
       models: {
         master: { provider: effectiveMaster!.provider as never, model: effectiveMaster!.model, fallback: effectiveMaster!.fallback },
         worker: { provider: workerCfg!.provider as never, model: workerCfg!.model, fallback: workerCfg!.fallback },
@@ -173,11 +189,19 @@ async function main(): Promise<void> {
     void apiKeyFor; void hasModels;
   }
 
+  const scheduler = new RoutineScheduler({
+    db,
+    jobs,
+    runtime,
+    seed: cfg.routines_seed,
+  });
+
   const gw = createServer({
     db,
     auth,
     jobs,
     runtime,
+    routines: scheduler,
     redactor,
     publicUrl: cfg.server.public_url,
     port: cfg.server.port,
@@ -199,16 +223,61 @@ async function main(): Promise<void> {
     runtime.setOnDelta((threadId, text) => gw.broadcast("event.thread.delta", { thread_id: threadId, delta: text }));
   }
 
-  const recovered = jobs.recoverOnBoot();
-  if (recovered.resumed > 0) {
-    console.log(`[boot] resumed ${recovered.resumed} interrupted job(s) from the run journal`);
+  const recovered = await recoverGatewayOnBoot(jobs, runtime);
+  if (recovered.echo.resumed > 0) {
+    console.log(`[boot] resumed ${recovered.echo.resumed} interrupted job(s) from the run journal`);
   }
+  if (recovered.model.resumed > 0) {
+    console.log(`[boot] re-drove ${recovered.model.resumed} in-flight model job(s)`);
+  }
+
+  scheduler.setBroadcast(gw.broadcast);
+  if (!runtime) {
+    const { TokenRelay } = await import("./relay");
+    scheduler.setMakeRelay((threadId) => {
+      let rowId: string | null = null;
+      const relay = new TokenRelay({
+        onChunk(text) {
+          gw.broadcast("event.thread.delta", { thread_id: threadId, delta: text });
+        },
+        flush() {
+          const text = relay.text;
+          if (!rowId && text.length > 0) {
+            const id = crypto.randomUUID();
+            const created_at = new Date().toISOString();
+            db.query(
+              "INSERT INTO messages (id, thread_id, role, body, artifact_refs) VALUES (?, ?, 'master', ?, '[]')",
+            ).run(id, threadId, text);
+            rowId = id;
+            gw.broadcast("event.thread", {
+              message: {
+                id,
+                thread_id: threadId,
+                role: "master",
+                body: text,
+                card: null,
+                artifact_refs: [],
+                created_at,
+              },
+            });
+          } else if (rowId) {
+            db.query("UPDATE messages SET body = ? WHERE id = ?").run(text, rowId);
+            gw.broadcast("event.thread.update", { id: rowId, thread_id: threadId, body: text });
+          }
+        },
+      });
+      return relay;
+    });
+  }
+  await scheduler.start();
+  console.log(`[boot] routine scheduler started (${scheduler.list().length} routine(s))`);
 
   console.log(`[boot] hivekit gateway listening on :${cfg.server.port}`);
   console.log(`[boot] data dir ${dataDir}; threads dir ${cfg.threads_dir}`);
 
   const shutdown = (sig: string) => {
     console.log(`[shutdown] ${sig} received; closing cleanly`);
+    scheduler.stop();
     gw.stop();
     process.exit(0);
   };
