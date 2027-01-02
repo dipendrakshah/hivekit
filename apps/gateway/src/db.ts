@@ -138,6 +138,25 @@ CREATE TABLE IF NOT EXISTS sessions (
 );
 `,
   },
+  {
+    version: 3,
+    name: "devices-and-proactive-state",
+    sql: `
+CREATE TABLE IF NOT EXISTS devices (
+  id                 TEXT PRIMARY KEY,
+  platform           TEXT NOT NULL,
+  transport          TEXT NOT NULL CHECK (transport IN ('fcm','ntfy','unifiedpush','http')),
+  token              TEXT,
+  endpoint           TEXT,
+  p256dh             TEXT,
+  auth_secret        TEXT,
+  app_instance_id    TEXT NOT NULL UNIQUE,
+  session_token_hash TEXT,
+  updated_at         TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+);
+CREATE INDEX IF NOT EXISTS idx_devices_session ON devices(session_token_hash);
+`,
+  },
 ];
 
 export function openDb(path: string): Database {

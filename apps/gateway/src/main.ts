@@ -17,9 +17,14 @@ import { ThreadWorkspace } from "./workspace";
 import { createServer } from "./server";
 import { mkdirSync, existsSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { ensureSiteClone } from "./tools";
+import { ensureSiteClone, loadEmailAuth } from "./tools";
 import { RoutineScheduler } from "./scheduler";
 import { recoverGatewayOnBoot } from "./boot";
+import { realImapPoller } from "@hivekit/connectors";
+import { Notifier } from "./notify";
+import { loadFcmCredential, RoutingPushSender } from "./push";
+import { EventTriggers } from "./triggers";
+import { CheckinLoop } from "./checkin";
 import {
   deriveEnvModels,
   KNOWN_PROVIDER_BASE,
@@ -225,6 +230,43 @@ async function main(): Promise<void> {
     seed: cfg.routines_seed,
   });
 
+  const fcm = loadFcmCredential(env);
+  if (fcm) {
+    redactor.register(fcm.private_key);
+    console.log("[boot] FCM sender configured");
+  }
+  const ntfyUrl = cfg.push.ntfy_url ?? env.NTFY_URL ?? null;
+  const ntfyToken = env.NTFY_TOKEN ?? null;
+  if (ntfyToken) redactor.register(ntfyToken);
+  if (ntfyUrl) console.log("[boot] HTTP push endpoint configured");
+  const pushSender = new RoutingPushSender({ fcm, ntfyUrl, ntfyToken });
+  if (!fcm && !ntfyUrl) {
+    console.log("[boot] no FCM credential or ntfy URL; device-registered HTTP endpoints still send, otherwise skip");
+  }
+  const notifier = new Notifier(db, pushSender);
+  runtime?.setOnNotify((event) => notifier.emit(event));
+
+  const webhookSecret = env.HIVEKIT_WEBHOOK_SECRET?.trim() || null;
+  if (webhookSecret) redactor.register(webhookSecret);
+
+  const imapHost = cfg.connectors.email?.imap_host ?? env.IMAP_HOST ?? "";
+  const emailAuth = await loadEmailAuth(secrets);
+  const mailPoller =
+    imapHost && emailAuth
+      ? realImapPoller({ host: imapHost, auth: { user: emailAuth.user, pass: emailAuth.pass }, logger: false })
+      : null;
+  if (mailPoller) console.log("[boot] IMAP poller ready");
+
+  const allowPrivatePushHosts = [...cfg.push.allow_private_hosts];
+  if (ntfyUrl) {
+    try {
+      allowPrivatePushHosts.push(new URL(ntfyUrl).hostname);
+    } catch {
+      /* ignore bad operator URL; sender will fail later */
+    }
+  }
+
+  let triggers: EventTriggers | undefined;
   const gw = createServer({
     db,
     auth,
@@ -234,6 +276,11 @@ async function main(): Promise<void> {
     redactor,
     publicUrl: cfg.server.public_url,
     port: cfg.server.port,
+    allowPrivatePushHosts,
+    onWebhook: (req) => {
+      if (!triggers) return Promise.resolve(Response.json({ error: "webhook not ready" }, { status: 503 }));
+      return triggers.handleWebhook(req);
+    },
     // Serve the built UI by default (container: /app/dist/web). An explicit
     // HIVEKIT_WEB_ROOT overrides; missing dir → API-only, same as before.
     webRoot:
@@ -301,12 +348,80 @@ async function main(): Promise<void> {
   await scheduler.start();
   console.log(`[boot] routine scheduler started (${scheduler.list().length} routine(s))`);
 
+  const startTriggeredJob = async (threadId: string, body: string) => {
+    if (runtime) {
+      await runtime.startJob(threadId, body);
+      return;
+    }
+    jobs.startEchoJob(threadId, body, () => {
+      // API-only boot: reuse the same echo stand-in as chat.
+      const { TokenRelay } = require("./relay") as typeof import("./relay");
+      let rowId: string | null = null;
+      const relay = new TokenRelay({
+        onChunk(text) {
+          gw.broadcast("event.thread.delta", { thread_id: threadId, delta: text });
+        },
+        flush() {
+          const text = relay.text;
+          if (!rowId && text.length > 0) {
+            const id = crypto.randomUUID();
+            const created_at = new Date().toISOString();
+            db.query(
+              "INSERT INTO messages (id, thread_id, role, body, artifact_refs) VALUES (?, ?, 'master', ?, '[]')",
+            ).run(id, threadId, text);
+            rowId = id;
+            gw.broadcast("event.thread", {
+              message: {
+                id,
+                thread_id: threadId,
+                role: "master",
+                body: text,
+                card: null,
+                artifact_refs: [],
+                created_at,
+              },
+            });
+          } else if (rowId) {
+            db.query("UPDATE messages SET body = ? WHERE id = ?").run(text, rowId);
+            gw.broadcast("event.thread.update", { id: rowId, thread_id: threadId, body: text });
+          }
+        },
+      });
+      return relay;
+    });
+  };
+
+  triggers = new EventTriggers({
+    db,
+    webhookSecret,
+    poller: mailPoller,
+    folders: cfg.connectors.email?.folders ?? ["INBOX"],
+    imapPollMs: cfg.triggers.imap_poll_ms,
+    startJob: startTriggeredJob,
+    broadcast: gw.broadcast,
+  });
+  triggers.start();
+  if (webhookSecret) console.log("[boot] authenticated webhook ready at POST /hooks/webhook");
+  else console.log("[boot] webhook secret not set; POST /hooks/webhook is disabled");
+
+  const checkin = new CheckinLoop({
+    db,
+    poller: mailPoller,
+    folders: cfg.connectors.email?.folders ?? ["INBOX"],
+    intervalMs: cfg.checkin.interval_ms,
+    broadcast: gw.broadcast,
+  });
+  checkin.start();
+  if (mailPoller) console.log("[boot] check-in loop started");
+
   console.log(`[boot] hivekit gateway listening on :${cfg.server.port}`);
   console.log(`[boot] data dir ${dataDir}; threads dir ${cfg.threads_dir}`);
 
   const shutdown = (sig: string) => {
     console.log(`[shutdown] ${sig} received; closing cleanly`);
     scheduler.stop();
+    triggers?.stop();
+    checkin.stop();
     gw.stop();
     process.exit(0);
   };

@@ -103,8 +103,24 @@ function App() {
         const frame = JSON.parse(ev.data as string);
         switch (frame.type) {
           case "res.hello": {
-            setSnapshot(frame.payload as Snapshot);
+            const snap = frame.payload as Snapshot;
+            setSnapshot(snap);
             setStreamText("");
+            const parked = (snap.pending_approvals ?? []).map((row) => {
+              const card = (row.card ?? {}) as Partial<ApprovalCard>;
+              return {
+                id: row.id,
+                job_id: row.job_id,
+                title: card.title ?? "(approval)",
+                diff_preview: card.diff_preview,
+                payload_summary: card.payload_summary ?? {},
+                action_kind: card.action_kind ?? "",
+                requires_receipt_for: card.requires_receipt_for ?? "",
+                source_flagged: card.source_flagged,
+                decided: "pending" as const,
+              };
+            });
+            setApprovals(parked);
             break;
           }
           case "event.thread": {
@@ -127,7 +143,12 @@ function App() {
             break;
           }
           case "event.approval": {
-            const a = frame.payload as { id: string; job_id: string; card?: ApprovalCard; status?: string };
+            const a = frame.payload as {
+              id: string;
+              job_id: string;
+              card?: ApprovalCard;
+              status?: "approved" | "denied" | "pending";
+            };
             setApprovals((prev) => {
               const idx = prev.findIndex((x) => x.id === a.id);
               const card: ApprovalCard = {
