@@ -1,5 +1,5 @@
-# Copy to deploy/.env / compose env. Keys do not live here —
-# set them once in Settings → Models/Connectors (stored encrypted in SQLite).
+# Copy to config/hivekit.yaml. Provider keys come from the environment
+# (`${PROVIDER}_API_KEY`) or the vault ref `provider.<name>.api_key`.
 
 server:
   port: 8787
@@ -15,6 +15,9 @@ models:
     provider: openrouter
     model: anthropic/claude-sonnet-4.6
     fallback: openai/gpt-4.1-mini
+    # Cross-provider fallback: keep `fallback` as the model id and set
+    # fallback_provider: deepseek
+    # or use fallback: { provider: deepseek, model: deepseek-flash }
     temperature: 0.2
     max_tokens: 8192
   worker:
@@ -58,6 +61,9 @@ memory:
 # are trusted before re-probing. Also invalidated early if a cached-capable model
 # starts failing calls that capability should cover — see ARCHITECTURE §4.4.1.
 capability_probe_ttl_days: 14
+# Per-lens timeout for the first-use capability probe. The old 3s default
+# made slow thinking models fail before a plan could start.
+capability_probe_timeout_ms: 20000
 
 limits:
   max_workers_per_job: 8
@@ -93,6 +99,9 @@ providers:
   zai:
     base_url: https://api.z.ai/api/paas/v4   # Z.ai (GLM). Key: ZAI_API_KEY env.
     # china mainland: https://open.bigmodel.cn/api/paas/v4
+  deepseek:
+    # First-party chat is POST {base}/chat/completions. Do not add /v1.
+    base_url: https://api.deepseek.com
   anthropic:
     base_url: https://api.anthropic.com
   ollama:

@@ -29,3 +29,11 @@ export { SpendRecorder } from "./spend";
 export type { SpendLogger } from "./spend";
 export { completeOpenAiCompat, buildOpenAiRequest } from "./openai";
 export { completeAnthropic, buildAnthropicRequest } from "./anthropic";
+export {
+  DEFAULT_PROBE_TIMEOUT_MS,
+  isDeepSeekEndpoint,
+  jsonFormatFor,
+  normalizeProviderBaseUrl,
+  anthropicMessagesUrl,
+  chatCompletionsUrl,
+} from "./compat";

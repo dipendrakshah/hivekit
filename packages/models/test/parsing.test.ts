@@ -139,7 +139,7 @@ describe("capability probe TTL", () => {
       now: () => now,
     });
     const firstCalls = fake.calls();
-    expect(firstCalls).toBe(6); // six lenses per ARCHITECTURE §4.4.1
+    expect(firstCalls).toBe(5); // native-tool lens skipped: live workers never send tools
 
     now += 30_000;
     const cached = await probeModel({ id: "m/one", provider: "openai_compat" }, ATTRIB, {

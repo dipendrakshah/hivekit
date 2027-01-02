@@ -11,7 +11,9 @@ import { parse } from "yaml";
 export interface RoleModelConfig {
   provider: string;
   model: string;
-  fallback?: string;
+  fallback?: string | { provider?: string; model: string };
+  /** When set, `fallback` is a model id on this provider rather than the role's own. */
+  fallback_provider?: string;
   temperature?: number;
   max_tokens?: number;
   timeout_ms?: number;
@@ -54,6 +56,8 @@ export interface HivekitConfig {
   };
   providers: Record<string, { base_url: string }>;
   capability_probe_ttl_days: number;
+  /** Per-lens timeout for the first-use capability probe. Thinking models need more than 3s. */
+  capability_probe_timeout_ms: number;
   connectors: {
     site?: { repo?: string; branch?: string; method?: string };
     x?: { handle?: string };
@@ -95,6 +99,7 @@ const DEFAULTS: HivekitConfig = {
   },
   providers: {},
   capability_probe_ttl_days: 14,
+  capability_probe_timeout_ms: 20_000,
   connectors: {},
   routines_seed: [],
 };
@@ -109,6 +114,7 @@ const KNOWN_TOP = new Set([
   "policy",
   "providers",
   "capability_probe_ttl_days",
+  "capability_probe_timeout_ms",
   "connectors",
   "routines_seed",
 ]);
@@ -144,12 +150,15 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): HivekitConfig 
     policy: { ...DEFAULTS.policy, ...(fileConfig.policy ?? {}) },
     providers: { ...DEFAULTS.providers, ...(fileConfig.providers ?? {}) },
     capability_probe_ttl_days: fileConfig.capability_probe_ttl_days ?? 14,
+    capability_probe_timeout_ms: fileConfig.capability_probe_timeout_ms ?? 20_000,
     connectors: { ...DEFAULTS.connectors, ...(fileConfig.connectors ?? {}) },
     routines_seed: fileConfig.routines_seed ?? [],
   };
 
   cfg.server.port = intEnv(env, "PORT") ?? cfg.server.port;
   if (env.PUBLIC_URL) cfg.server.public_url = env.PUBLIC_URL;
+  const probeTimeout = intEnvAllowLarge(env, "HIVEKIT_PROBE_TIMEOUT_MS");
+  if (probeTimeout) cfg.capability_probe_timeout_ms = probeTimeout;
 
   validate(cfg);
   return cfg;
@@ -165,6 +174,16 @@ function intEnv(env: NodeJS.ProcessEnv, name: string): number | undefined {
   return n;
 }
 
+function intEnvAllowLarge(env: NodeJS.ProcessEnv, name: string): number | undefined {
+  const v = env[name];
+  if (!v) return undefined;
+  const n = Number(v);
+  if (!Number.isInteger(n) || n < 1000 || n > 300_000) {
+    throw new Error(`config: ${name}="${v}" must be an integer 1000..300000`);
+  }
+  return n;
+}
+
 function validate(cfg: HivekitConfig): void {
   if (cfg.limits.max_workers_per_job < 1 || cfg.limits.max_workers_per_job > 8) {
     throw new Error("config: limits.max_workers_per_job must be 1..8");
@@ -174,6 +193,9 @@ function validate(cfg: HivekitConfig): void {
   }
   if (cfg.limits.tool_calls_per_worker !== 8) {
     throw new Error("config: limits.tool_calls_per_worker is fixed at 8 in v1");
+  }
+  if (cfg.capability_probe_timeout_ms < 1000 || cfg.capability_probe_timeout_ms > 300_000) {
+    throw new Error("config: capability_probe_timeout_ms must be 1000..300000");
   }
   // The always-ask set is enforced in every mode (FR-S2) — config cannot
   // remove these, in `auto` or otherwise.

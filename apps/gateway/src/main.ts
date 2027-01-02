@@ -20,6 +20,14 @@ import { dirname, join } from "node:path";
 import { ensureSiteClone } from "./tools";
 import { RoutineScheduler } from "./scheduler";
 import { recoverGatewayOnBoot } from "./boot";
+import {
+  deriveEnvModels,
+  KNOWN_PROVIDER_BASE,
+  preloadProviderKeys,
+  resolveProviderApiKey,
+  resolveRoleFallback,
+} from "./models-boot";
+import { normalizeProviderBaseUrl } from "@hivekit/models";
 
 function fail(message: string): never {
   console.error(`hivekit: ${message}`);
@@ -87,42 +95,46 @@ async function main(): Promise<void> {
 
   // --- Master runtime (stream 03). Optional: boots API-only without keys.
   const providers = cfg.providers as Record<string, { base_url: string }>;
-  const apiKeyFor = (provider: string): string | null => {
-    const envName = `${provider.toUpperCase()}_API_KEY`;
-    // "zai" is the configured provider name for Z.ai; accept both spellings.
-    const aliases: Record<string, string> = { Z_AI_API_KEY: "ZAI_API_KEY", GLM_API_KEY: "ZAI_API_KEY" };
-    return env[envName] ?? (aliases[envName] ? env[aliases[envName]] : null) ?? null;
-  };
-  // Zero-config boot: no models in the config file? Derive them from whichever
-  // provider key exists in the environment. One key = a thinking hive.
-  const envModels = (() => {
-    if (cfg.models.master || cfg.models.worker) return null;
-    const candidates: Array<{ provider: string; model: string }> = [
-      { provider: "zai", model: "glm-5.3-flash" },
-      { provider: "openrouter", model: "openrouter/auto" },
-      { provider: "anthropic", model: "claude-sonnet-4-5" },
-    ];
-    const first = candidates.find((c) => apiKeyFor(c.provider));
-    if (!first) return null;
-    // The base_url map comes from config; with no config file, synthesize the
-    // registry entry for whichever provider we just derived models from.
-    const KNOWN_BASE: Record<string, string> = {
-      zai: "https://api.z.ai/api/paas/v4",
-      openrouter: "https://openrouter.ai/api/v1",
-      anthropic: "https://api.anthropic.com/v1",
-    };
-    providers[first.provider] = { base_url: KNOWN_BASE[first.provider]! };
-    console.log(`[boot] no models in config — deriving master+worker from ${first.provider} key`);
-    const withFallback = { ...first, fallback: undefined as string | undefined };
-    return { master: withFallback, worker: withFallback };
-  })();
+  for (const [name, base] of Object.entries(KNOWN_PROVIDER_BASE)) {
+    if (!providers[name]) continue;
+    providers[name] = { base_url: normalizeProviderBaseUrl(name, providers[name]!.base_url || base) };
+  }
+  const keySources = { vault, env, redactor };
+  const envModels = await deriveEnvModels({
+    hasConfiguredModels: Boolean(cfg.models.master || cfg.models.worker),
+    vault,
+    env,
+    redactor,
+    providers,
+  });
+  if (envModels) {
+    console.log(`[boot] no models in config — deriving master+worker from ${envModels.master.provider} key`);
+  }
 
   // One-key boot: if the master's provider has no key but the worker's does,
   // the master runs on the worker's provider — a hive with one key still thinks.
   const masterCfg = cfg.models.master ?? envModels?.master;
   const workerCfg = cfg.models.worker ?? envModels?.worker;
-  const masterKey = masterCfg ? apiKeyFor(masterCfg.provider) : null;
-  const workerKey = workerCfg ? apiKeyFor(workerCfg.provider) : null;
+  const masterFallback = masterCfg ? resolveRoleFallback(masterCfg) : null;
+  const workerFallback = workerCfg ? resolveRoleFallback(workerCfg) : null;
+  const providerNames = [
+    ...Object.keys(providers),
+    masterCfg?.provider,
+    workerCfg?.provider,
+    masterFallback?.provider,
+    workerFallback?.provider,
+  ].filter((p): p is string => Boolean(p));
+  for (const name of providerNames) {
+    if (!providers[name] && KNOWN_PROVIDER_BASE[name]) {
+      providers[name] = { base_url: KNOWN_PROVIDER_BASE[name]! };
+    }
+  }
+  const providerKeys = await preloadProviderKeys(providerNames, keySources);
+  const apiKeyFor = (provider: string): string | null => providerKeys.get(provider) ?? null;
+  const masterKey = masterCfg ? await resolveProviderApiKey(masterCfg.provider, keySources) : null;
+  const workerKey = workerCfg ? await resolveProviderApiKey(workerCfg.provider, keySources) : null;
+  if (masterKey && masterCfg) providerKeys.set(masterCfg.provider, masterKey);
+  if (workerKey && workerCfg) providerKeys.set(workerCfg.provider, workerKey);
   const effectiveMaster = masterCfg && masterKey ? masterCfg : workerCfg;
   if (effectiveMaster !== masterCfg && effectiveMaster)
     console.log("[boot] no key for master provider — master riding the worker's provider");
@@ -151,14 +163,31 @@ async function main(): Promise<void> {
       },
       siteRepo,
       models: {
-        master: { provider: effectiveMaster!.provider as never, model: effectiveMaster!.model, fallback: effectiveMaster!.fallback },
-        worker: { provider: workerCfg!.provider as never, model: workerCfg!.model, fallback: workerCfg!.fallback },
+        master: {
+          provider: effectiveMaster!.provider as never,
+          model: effectiveMaster!.model,
+          fallback: masterFallback && effectiveMaster === masterCfg ? masterFallback.model : undefined,
+          fallbackProvider: masterFallback && effectiveMaster === masterCfg ? masterFallback.provider : undefined,
+          temperature: effectiveMaster!.temperature,
+          max_tokens: effectiveMaster!.max_tokens,
+          timeout_ms: effectiveMaster!.timeout_ms,
+        },
+        worker: {
+          provider: workerCfg!.provider as never,
+          model: workerCfg!.model,
+          fallback: workerFallback?.model,
+          fallbackProvider: workerFallback?.provider,
+          temperature: workerCfg!.temperature,
+          max_tokens: workerCfg!.max_tokens,
+          timeout_ms: workerCfg!.timeout_ms,
+        },
       },
       providers,
       apiKeyFor,
       catalog,
       limits: cfg.limits,
       capabilityTtlMs: (cfg.capability_probe_ttl_days ?? 14) * 86_400_000,
+      capabilityProbeTimeoutMs: cfg.capability_probe_timeout_ms,
       policyOverrides: compilePolicy({
         mode: cfg.policy.mode,
         always_ask: cfg.policy.always_ask,

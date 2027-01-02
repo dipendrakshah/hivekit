@@ -38,6 +38,9 @@ export interface TaskContext {
   /** May return null when no fallback configured — ladder then uses 2 arms. */
   fallbackModel: () => { provider: import("@hivekit/models").ProviderId; id: string } | null;
   complete: (req: CompletionRequest) => Promise<{ text: string }>;
+  temperature?: number;
+  maxTokens?: number;
+  timeoutMs?: number;
   /** Bus pre-registered with THIS job's allowed tools. */
   bus: ToolBus;
   /** Detect duplicate calls; gateway passes a per-task set. */
@@ -100,9 +103,9 @@ export async function runTask(task: PlanTask, ctx: TaskContext): Promise<TaskOut
       model: ctx.model,
       system,
       messages: [...messages],
-      maxTokens: 2048,
-      temperature: 0.2,
-      timeoutMs: Math.max(5_000, deadline - Date.now()),
+      maxTokens: ctx.maxTokens ?? 2048,
+      temperature: ctx.temperature ?? 0.2,
+      timeoutMs: ctx.timeoutMs ?? Math.max(5_000, deadline - Date.now()),
       attribution: { thread_id: ctx.threadId, job_id: ctx.jobId, task_id: ctx.taskId },
     }).then((r) => r.text);
     ctx.onDelta?.(text);
@@ -181,9 +184,9 @@ async function ladderValidate(
       model: ctx.model,
       system: buildWorkerSystem(task, ctx),
       messages: [{ role: "user", content: `${buildUserTurn(task, ctx)}\n\nYour previous reply (invalid):\n${rawText.slice(0, 2_000)}` }],
-      maxTokens: 2048,
-      temperature: 0.1,
-      timeoutMs: 30_000,
+      maxTokens: ctx.maxTokens ?? 2048,
+      temperature: ctx.temperature ?? 0.1,
+      timeoutMs: ctx.timeoutMs ?? 30_000,
       attribution: { thread_id: ctx.threadId, job_id: ctx.jobId, task_id: ctx.taskId },
     },
     buildAttempt: (_n, _arm, failures) => ({
@@ -201,9 +204,9 @@ async function ladderValidate(
               ]
             : []),
         ],
-        maxTokens: 2048,
-        temperature: 0.1,
-        timeoutMs: 30_000,
+        maxTokens: ctx.maxTokens ?? 2048,
+        temperature: ctx.temperature ?? 0.1,
+        timeoutMs: ctx.timeoutMs ?? 30_000,
         attribution: { thread_id: ctx.threadId, job_id: ctx.jobId, task_id: ctx.taskId },
       },
       input: null,
@@ -233,9 +236,9 @@ async function ladderValidate(
             model: fb,
             system: buildWorkerSystem(task, ctx),
             messages: [{ role: "user", content: buildUserTurn(task, ctx) }],
-            maxTokens: 2048,
-            temperature: 0.1,
-            timeoutMs: 30_000,
+            maxTokens: ctx.maxTokens ?? 2048,
+            temperature: ctx.temperature ?? 0.1,
+            timeoutMs: ctx.timeoutMs ?? 30_000,
             attribution: { thread_id: ctx.threadId, job_id: ctx.jobId, task_id: ctx.taskId },
           };
           return base;
