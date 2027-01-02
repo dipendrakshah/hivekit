@@ -3,8 +3,8 @@
  *
  * Create/list/pause/resume persist in the `routines` table. A tick (or boot
  * catch-up) starts a job on the routine's thread with a synthetic operator
- * message. Event triggers, outbound notify, and check-in loops are out of
- * scope for this wiring.
+ * message. Event triggers, notify, and check-in live in triggers.ts,
+ * notify.ts, and checkin.ts.
  */
 import { randomUUID } from "node:crypto";
 import type { Database } from "bun:sqlite";

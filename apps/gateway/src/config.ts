@@ -64,6 +64,17 @@ export interface HivekitConfig {
     email?: { imap_host?: string; smtp_host?: string; folders?: string[] };
   };
   routines_seed: Array<{ name: string; cron: string; prompt: string; notify: string }>;
+  /** Non-secret push/trigger knobs. Credentials stay in env. */
+  push: {
+    ntfy_url?: string;
+    allow_private_hosts: string[];
+  };
+  triggers: {
+    imap_poll_ms: number;
+  };
+  checkin: {
+    interval_ms: number;
+  };
 }
 
 const DEFAULTS: HivekitConfig = {
@@ -102,6 +113,9 @@ const DEFAULTS: HivekitConfig = {
   capability_probe_timeout_ms: 20_000,
   connectors: {},
   routines_seed: [],
+  push: { allow_private_hosts: [] },
+  triggers: { imap_poll_ms: 3_600_000 },
+  checkin: { interval_ms: 4 * 3_600_000 },
 };
 
 const KNOWN_TOP = new Set([
@@ -117,6 +131,9 @@ const KNOWN_TOP = new Set([
   "capability_probe_timeout_ms",
   "connectors",
   "routines_seed",
+  "push",
+  "triggers",
+  "checkin",
 ]);
 
 function assertKnownKeys(obj: Record<string, unknown>, allowed: Set<string>, where: string) {
@@ -153,12 +170,24 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): HivekitConfig 
     capability_probe_timeout_ms: fileConfig.capability_probe_timeout_ms ?? 20_000,
     connectors: { ...DEFAULTS.connectors, ...(fileConfig.connectors ?? {}) },
     routines_seed: fileConfig.routines_seed ?? [],
+    push: {
+      ...DEFAULTS.push,
+      ...(fileConfig.push ?? {}),
+      allow_private_hosts: fileConfig.push?.allow_private_hosts ?? DEFAULTS.push.allow_private_hosts,
+    },
+    triggers: { ...DEFAULTS.triggers, ...(fileConfig.triggers ?? {}) },
+    checkin: { ...DEFAULTS.checkin, ...(fileConfig.checkin ?? {}) },
   };
 
   cfg.server.port = intEnv(env, "PORT") ?? cfg.server.port;
   if (env.PUBLIC_URL) cfg.server.public_url = env.PUBLIC_URL;
   const probeTimeout = intEnvAllowLarge(env, "HIVEKIT_PROBE_TIMEOUT_MS");
   if (probeTimeout) cfg.capability_probe_timeout_ms = probeTimeout;
+  if (env.NTFY_URL) cfg.push.ntfy_url = env.NTFY_URL;
+  const imapPoll = intEnvMs(env, "HIVEKIT_IMAP_POLL_MS");
+  if (imapPoll) cfg.triggers.imap_poll_ms = imapPoll;
+  const checkinMs = intEnvMs(env, "HIVEKIT_CHECKIN_MS");
+  if (checkinMs) cfg.checkin.interval_ms = checkinMs;
 
   validate(cfg);
   return cfg;
@@ -184,6 +213,16 @@ function intEnvAllowLarge(env: NodeJS.ProcessEnv, name: string): number | undefi
   return n;
 }
 
+function intEnvMs(env: NodeJS.ProcessEnv, name: string): number | undefined {
+  const v = env[name];
+  if (!v) return undefined;
+  const n = Number(v);
+  if (!Number.isInteger(n) || n < 60_000 || n > 24 * 3_600_000) {
+    throw new Error(`config: ${name}="${v}" must be an integer 60000..86400000`);
+  }
+  return n;
+}
+
 function validate(cfg: HivekitConfig): void {
   if (cfg.limits.max_workers_per_job < 1 || cfg.limits.max_workers_per_job > 8) {
     throw new Error("config: limits.max_workers_per_job must be 1..8");
@@ -196,6 +235,12 @@ function validate(cfg: HivekitConfig): void {
   }
   if (cfg.capability_probe_timeout_ms < 1000 || cfg.capability_probe_timeout_ms > 300_000) {
     throw new Error("config: capability_probe_timeout_ms must be 1000..300000");
+  }
+  if (cfg.triggers.imap_poll_ms < 60_000 || cfg.triggers.imap_poll_ms > 24 * 3_600_000) {
+    throw new Error("config: triggers.imap_poll_ms must be 60000..86400000");
+  }
+  if (cfg.checkin.interval_ms < 60_000 || cfg.checkin.interval_ms > 24 * 3_600_000) {
+    throw new Error("config: checkin.interval_ms must be 60000..86400000");
   }
   // The always-ask set is enforced in every mode (FR-S2) — config cannot
   // remove these, in `auto` or otherwise.

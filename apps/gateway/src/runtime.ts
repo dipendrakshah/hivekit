@@ -65,6 +65,13 @@ export interface RuntimeDeps {
   /** Vault/env connector wiring for the live job bus. */
   connectors?: ToolWireDeps;
   siteRepo?: SiteRepo | null;
+  /** Closed-client notify. Failures must not throw into the job. */
+  onNotify?: (event: {
+    kind: "approval-waiting" | "job-failed" | "run-done";
+    thread_id: string;
+    job_id: string;
+    approval_id?: string;
+  }) => void;
 }
 
 export class MasterRuntime {
@@ -95,6 +102,10 @@ export class MasterRuntime {
     this.deps.onDelta = fn;
   }
 
+  setOnNotify(fn: RuntimeDeps["onNotify"]): void {
+    this.deps.onNotify = fn;
+  }
+
   // ------------------------------------------------------------------ entries
 
   async startJob(threadId: string, userMessage: string): Promise<string> {
@@ -116,6 +127,7 @@ export class MasterRuntime {
     const plan = await this.#makePlan(threadId, jobId, userMessage, workDir);
     if (!plan.ok) {
       this.#finishJob(jobId, "failed", `planning failed: ${plan.error}`);
+      this.#notify({ kind: "job-failed", thread_id: threadId, job_id: jobId });
       this.insertSystem(threadId, `⚠️ Planning failed: ${plan.error.slice(0, 300)}`);
       return jobId;
     }
@@ -383,7 +395,13 @@ export class MasterRuntime {
         "INSERT INTO approvals (id, job_id, action_kind, payload_json, status) VALUES (?, ?, ?, ?, 'pending')",
       )
       .run(approvalId, jobId, dbKind[card.action_kind] ?? "exec", JSON.stringify({ ...card, receipt_hash: payloadHash }));
-    this.deps.broadcast("event.approval", { id: approvalId, job_id: jobId, card });
+    this.deps.broadcast("event.approval", { id: approvalId, job_id: jobId, thread_id: threadId, card });
+    this.#notify({
+      kind: "approval-waiting",
+      thread_id: threadId,
+      job_id: jobId,
+      approval_id: approvalId,
+    });
     this.insertSystem(threadId, `⏸️ Approval needed: ${card.title}`);
 
     // Park until decide() resolves; the runtime does not time out approvals.
@@ -430,6 +448,11 @@ export class MasterRuntime {
       .run(spend, jobId);
     this.insertSystem(threadId, `🏁 Job finished (${status}).\n${summary}\nSpend: $${spend.toFixed(4)}`);
     this.deps.broadcast("event.job", { job: this.getJob(jobId) });
+    this.#notify({
+      kind: status === "failed" ? "job-failed" : "run-done",
+      thread_id: threadId,
+      job_id: jobId,
+    });
     this.#buses.delete(jobId);
   }
 
@@ -440,6 +463,19 @@ export class MasterRuntime {
       .query("UPDATE jobs SET status = ?, finished_at = ? WHERE id = ?")
       .run(status, new Date().toISOString(), jobId);
     void error;
+  }
+
+  #notify(event: {
+    kind: "approval-waiting" | "job-failed" | "run-done";
+    thread_id: string;
+    job_id: string;
+    approval_id?: string;
+  }): void {
+    try {
+      this.deps.onNotify?.(event);
+    } catch (err) {
+      console.error(`[push] ${(err as Error).message.slice(0, 200)}`);
+    }
   }
 
   insertSystem(threadId: string, body: string): void {
@@ -527,7 +563,10 @@ export class MasterRuntime {
       // Fire-and-forget with job-level isolation; boot must not hang on models.
       void this.#prepareSite(j.id)
         .then(() => this.#runPendingTasks(j.id, j.thread_id))
-        .catch((err) => this.#finishJob(j.id, "failed", (err as Error).message.slice(0, 300)));
+        .catch((err) => {
+          this.#finishJob(j.id, "failed", (err as Error).message.slice(0, 300));
+          this.#notify({ kind: "job-failed", thread_id: j.thread_id, job_id: j.id });
+        });
     }
     return { resumed: jobs.length, jobs: jobs.map((j) => j.id) };
   }

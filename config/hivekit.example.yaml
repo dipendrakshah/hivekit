@@ -120,6 +120,15 @@ connectors:
     smtp_host: smtp.gmail.com            # sends always require approval
     folders: [INBOX]
 
+# Optional. IMAP poll starts only when mail credentials exist.
+# triggers:
+#   imap_poll_ms: 3600000
+# checkin:
+#   interval_ms: 14400000
+# push:
+#   ntfy_url: https://ntfy.example.com/hivekit
+#   allow_private_hosts: []
+
 # Routines are normally created from chat ("every morning at 07:00 …")
 # and stored in SQLite. Seed a few declaratively if you prefer:
 routines_seed:

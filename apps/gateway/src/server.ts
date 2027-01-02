@@ -3,8 +3,8 @@
  *
  * One port (default 8787): static UI at /, healthz, REST auth endpoints,
  * JSON frames over WS at /ws. Zod validation happens exactly here — the WS
- * frame boundary. Keepalive: 25 s ping interval; a client silent for 60 s
- * (2 missed pongs) is closed server-side.
+ * frame boundary. Keepalive: 25 s ping interval; a pong or any inbound frame
+ * counts as activity. A client silent for 60 s (2 missed pongs) is closed.
  */
 import type { Database } from "bun:sqlite";
 import {
@@ -22,6 +22,7 @@ import type { JobRunner } from "./jobs";
 import type { MasterRuntime } from "./runtime";
 import type { Redactor } from "./redact";
 import type { RoutineScheduler } from "./scheduler";
+import { deleteDevice, deleteDevicesForSession, registerDevice } from "./devices";
 
 const PING_INTERVAL_MS = 25_000;
 const IDLE_TIMEOUT_MS = 60_000;
@@ -38,6 +39,10 @@ export interface ServerDeps {
   publicUrl: string;
   port?: number;
   webRoot?: string; // directory of the built web app; omitted = API-only
+  pingIntervalMs?: number;
+  idleTimeoutMs?: number;
+  allowPrivatePushHosts?: string[];
+  onWebhook?: (req: Request) => Promise<Response>;
 }
 
 interface WsData {
@@ -108,6 +113,27 @@ export function createServer(deps: ServerDeps) {
       db.query("SELECT value FROM settings WHERE key = 'models'").get() as { value: string } | undefined
     )?.value;
 
+    const pendingRows = db
+      .query(
+        `SELECT a.id, a.job_id, a.payload_json, j.thread_id
+         FROM approvals a JOIN jobs j ON j.id = a.job_id
+         WHERE a.status = 'pending'
+         ORDER BY a.created_at`,
+      )
+      .all() as Array<{ id: string; job_id: string; payload_json: string; thread_id: string }>;
+    const pending_approvals = pendingRows.map((row) => {
+      let card: unknown = {};
+      try {
+        const parsed = JSON.parse(row.payload_json) as Record<string, unknown>;
+        const { receipt_hash: _receipt, ...rest } = parsed;
+        void _receipt;
+        card = rest;
+      } catch {
+        card = {};
+      }
+      return { id: row.id, job_id: row.job_id, thread_id: row.thread_id, card };
+    });
+
     return {
       you: { auth: authMode },
       threads,
@@ -131,6 +157,7 @@ export function createServer(deps: ServerDeps) {
         notify: r.notify_policy as Snapshot["routines"][number]["notify"],
         next_run_at: r.next_run_at ?? null,
       })),
+      pending_approvals,
       models: modelSettings ? JSON.parse(modelSettings) : { master: null, worker: null },
       server_time: nowIso(),
     };
@@ -225,7 +252,6 @@ export function createServer(deps: ServerDeps) {
       return sendError(ws, null, "bad_frame", env.error.issues[0]?.message ?? "malformed envelope");
     }
     const frame = env.data;
-    ws.data.lastSeen = Date.now();
 
     if (frame.type.startsWith("event.")) {
       return sendError(ws, frame.id, "bad_frame", "events are server→client only");
@@ -380,7 +406,7 @@ export function createServer(deps: ServerDeps) {
       // CSRF defense-in-depth (cookies are SameSite=Strict already): any
       // state-changing REST call with cross-site signals is refused. Absent
       // headers (curl, same-origin fetch) pass.
-      if (req.method === "POST" && url.pathname.startsWith("/api/")) {
+      if ((req.method === "POST" || req.method === "DELETE") && url.pathname.startsWith("/api/")) {
         const site = req.headers.get("sec-fetch-site");
         const origin = req.headers.get("origin");
         if (site === "cross-site") return new Response("cross-site refused", { status: 403 });
@@ -405,12 +431,33 @@ export function createServer(deps: ServerDeps) {
         return handleLogin(req);
       }
       if (url.pathname === "/api/auth/logout" && req.method === "POST") {
-        const token = parseCookie(req.headers.get("cookie"));
-        if (token) auth.logout(token);
+        const token = sessionTokenFrom(req, url);
+        if (token) {
+          deleteDevicesForSession(db, token);
+          auth.logout(token);
+        }
         return new Response(null, {
           status: 204,
           headers: { "set-cookie": "hk_session=; Path=/; HttpOnly; Max-Age=0" },
         });
+      }
+
+      if (url.pathname === "/api/devices" && req.method === "POST") {
+        return handleDeviceRegister(req, url);
+      }
+      if (url.pathname.startsWith("/api/devices/") && req.method === "DELETE") {
+        const token = sessionTokenFrom(req, url);
+        if (!token || !auth.validateSession(token)) {
+          return new Response("unauthorized", { status: 401 });
+        }
+        const id = url.pathname.slice("/api/devices/".length);
+        if (!id || !deleteDevice(db, id)) return Response.json({ error: "not found" }, { status: 404 });
+        return new Response(null, { status: 204 });
+      }
+
+      if (url.pathname === "/hooks/webhook" && req.method === "POST") {
+        if (!deps.onWebhook) return Response.json({ error: "webhook not configured" }, { status: 404 });
+        return deps.onWebhook(req);
       }
 
       // ---- WebSocket upgrade (session cookie or ?token= for non-browser clients)
@@ -447,7 +494,12 @@ export function createServer(deps: ServerDeps) {
         sockets.set(nextSocketId++, ws);
       },
       message(ws, raw) {
+        // Any inbound frame is activity, including a malformed one.
+        ws.data.lastSeen = Date.now();
         void handleFrame(ws, raw);
+      },
+      pong(ws) {
+        ws.data.lastSeen = Date.now();
       },
       close(ws) {
         for (const [id, s] of sockets) {
@@ -461,6 +513,48 @@ export function createServer(deps: ServerDeps) {
       return new Response("internal error", { status: 500 });
     },
   });
+
+  function sessionTokenFrom(req: Request, url: URL): string | null {
+    const cookie = parseCookie(req.headers.get("cookie"));
+    if (cookie) return cookie;
+    const query = url.searchParams.get("token");
+    if (query) return query;
+    const header = req.headers.get("authorization");
+    if (header?.toLowerCase().startsWith("bearer ")) return header.slice(7).trim();
+    return null;
+  }
+
+  async function handleDeviceRegister(req: Request, url: URL): Promise<Response> {
+    const token = sessionTokenFrom(req, url);
+    if (!token || !auth.validateSession(token)) {
+      return new Response("unauthorized", { status: 401 });
+    }
+    let body: unknown;
+    try {
+      body = await req.json();
+    } catch {
+      return Response.json({ error: "invalid json" }, { status: 400 });
+    }
+    const parsed = z
+      .object({
+        platform: z.string().min(1).max(40),
+        transport: z.string().min(1).max(32),
+        token: z.string().min(1).max(4096).optional(),
+        endpoint: z.string().min(1).max(2048).optional(),
+        p256dh: z.string().min(1).max(256).optional(),
+        auth: z.string().min(1).max(256).optional(),
+        app_instance_id: z.string().min(1).max(128),
+      })
+      .safeParse(body);
+    if (!parsed.success) return Response.json({ error: "invalid payload" }, { status: 400 });
+    const result = await registerDevice(db, parsed.data, {
+      sessionToken: token,
+      allowPrivateHosts: deps.allowPrivatePushHosts,
+    });
+    if (!result.ok) return Response.json({ error: result.error }, { status: result.status });
+    if (parsed.data.token) redactor.register(parsed.data.token);
+    return Response.json({ ok: true, id: result.id });
+  }
 
   async function handleLogin(req: Request): Promise<Response> {
     let body: unknown;
@@ -497,9 +591,13 @@ export function createServer(deps: ServerDeps) {
     return new Response(file);
   }
 
-  // Keepalive: ping every 25 s; close after 60 s of silence (2 missed pongs).
+  const pingIntervalMs = deps.pingIntervalMs ?? PING_INTERVAL_MS;
+  const idleTimeoutMs = deps.idleTimeoutMs ?? IDLE_TIMEOUT_MS;
+
+  // Keepalive: ping on the documented interval; a pong or inbound frame
+  // refreshes lastSeen. Close only after the documented idle window.
   const keepalive = setInterval(() => {
-    const cutoff = Date.now() - IDLE_TIMEOUT_MS;
+    const cutoff = Date.now() - idleTimeoutMs;
     for (const [id, ws] of sockets) {
       if (ws.data.lastSeen < cutoff) {
         ws.close(1000, "idle timeout");
@@ -508,7 +606,7 @@ export function createServer(deps: ServerDeps) {
       }
       if (ws.readyState === WebSocket.OPEN) ws.ping();
     }
-  }, PING_INTERVAL_MS);
+  }, pingIntervalMs);
 
   return {
     server,

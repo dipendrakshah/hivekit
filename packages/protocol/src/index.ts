@@ -226,12 +226,22 @@ export const SnapshotRoutine = z.object({
 });
 export type SnapshotRoutine = z.infer<typeof SnapshotRoutine>;
 
+/** Live parked card restored after reconnect. Matches the runtime broadcast, not ApprovalCard. */
+export const SnapshotPendingApproval = z.object({
+  id: z.string(),
+  job_id: z.string(),
+  thread_id: z.string(),
+  card: z.unknown(),
+});
+export type SnapshotPendingApproval = z.infer<typeof SnapshotPendingApproval>;
+
 export const Snapshot = z.object({
   you: z.object({ auth: z.enum(["passkey", "token"]) }).strict(),
   threads: z.array(SnapshotThread),
   messages: z.array(SnapshotMessage), // most recent thread's history
   jobs: z.array(SnapshotJob),
   routines: z.array(SnapshotRoutine),
+  pending_approvals: z.array(SnapshotPendingApproval),
   models: z.object({
     master: z.string().nullable(),
     worker: z.string().nullable(),
